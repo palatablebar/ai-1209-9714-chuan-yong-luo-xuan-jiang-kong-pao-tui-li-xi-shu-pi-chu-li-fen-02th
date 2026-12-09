@@ -7,6 +7,7 @@ from .contracts import (
     OptimisticLockError,
     PayloadConflictError,
     PolicyVersionRecord,
+    PredictionReceipt,
     RollbackReceipt,
     StalePolicyError,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "OptimisticLockError",
     "PayloadConflictError",
     "PolicyVersionRecord",
+    "PredictionReceipt",
     "RollbackReceipt",
     "StalePolicyError",
     "compute_payload_digest",

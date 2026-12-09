@@ -23,6 +23,7 @@ class HydroApiRouter:
         "GET /routes",
         "GET /api/v1/hydro/state",
         "POST /api/v1/hydro/batches",
+        "POST /api/v1/hydro/predictions",
         "POST /api/v1/hydro/policies/rollback",
         "GET /api/v1/hydro/audit",
     )
@@ -63,6 +64,18 @@ class HydroApiRouter:
                 return HTTPStatus.CONFLICT, {"error": "conflict", "detail": str(exc)}
             except StalePolicyError as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "stale_or_gated", "detail": str(exc)}
+            except (ValueError, LedgerError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(exc)}
+
+        if upper_method == "POST" and path == "/api/v1/hydro/predictions":
+            try:
+                payload = self._parse_json_body(body)
+                result = self.coordinator.predict_condition(payload)
+                return HTTPStatus.OK, result
+            except (OptimisticLockError, PayloadConflictError) as exc:
+                return HTTPStatus.CONFLICT, {"error": "conflict", "detail": str(exc)}
+            except StalePolicyError as exc:
+                return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "stale_or_deferred", "detail": str(exc)}
             except (ValueError, LedgerError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(exc)}
 

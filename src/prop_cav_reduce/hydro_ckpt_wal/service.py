@@ -1,10 +1,12 @@
 """SQLite WAL ledger for tunnel operating-condition policies and checkpoints."""
 
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any
 
 from .contracts import (
@@ -14,6 +16,7 @@ from .contracts import (
     OptimisticLockError,
     PayloadConflictError,
     PolicyVersionRecord,
+    PredictionReceipt,
     RollbackReceipt,
     StalePolicyError,
 )
@@ -21,6 +24,17 @@ from .contracts import (
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _locked(method):
+    """Serialise access to the single shared sqlite3 connection across threads."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def compute_payload_digest(payload: Any) -> str:
@@ -35,6 +49,11 @@ class HydroLedgerStore:
     def __init__(self, db_path: str | Path = ":memory:", feature_dim: int = 7) -> None:
         self.db_path = str(db_path)
         self.feature_dim = feature_dim
+        # A single sqlite3 connection shared across HTTP worker threads must be
+        # serialised: sqlite3 statement execution is not thread-safe, and nested
+        # ``BEGIN IMMEDIATE`` from two threads raises "cannot start a transaction
+        # within a transaction".  The reentrant lock also allows composing methods.
+        self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
@@ -43,9 +62,11 @@ class HydroLedgerStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._init_schema()
-        self._seed_defaults()
+        with self._lock:
+            self._init_schema()
+            self._seed_defaults()
 
+    @_locked
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         self._conn.close()
@@ -85,6 +106,13 @@ class HydroLedgerStore:
                 policy_version TEXT NOT NULL, revision INTEGER NOT NULL,
                 batch_id TEXT NOT NULL, detail_json TEXT NOT NULL, created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS predictions (
+                prediction_id TEXT PRIMARY KEY, target_label TEXT NOT NULL,
+                policy_version TEXT NOT NULL, revision INTEGER NOT NULL,
+                status TEXT NOT NULL, allow_predict INTEGER NOT NULL,
+                predicted_kt REAL, predicted_kq REAL, support_count INTEGER NOT NULL,
+                payload_digest TEXT NOT NULL, created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -111,6 +139,7 @@ class HydroLedgerStore:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_locked
     def get_active_policy(self) -> PolicyVersionRecord:
         """Return the currently active operating-condition policy record."""
         state = self._conn.execute("SELECT active_version, revision FROM ledger_state WHERE id = 1").fetchone()
@@ -121,6 +150,7 @@ class HydroLedgerStore:
             bool(row["is_active"]), bool(row["frozen"]),
         )
 
+    @_locked
     def get_latest_checkpoint(self, policy_version: str | None = None) -> CheckpointSnapshot:
         """Return the latest non-frozen checkpoint for the active or specified policy."""
         pol_ver = policy_version or self.get_active_policy().policy_version
@@ -147,6 +177,7 @@ class HydroLedgerStore:
             raise OptimisticLockError(f"expected revision {expected_revision}, active revision is {cur_rev}")
         return state["active_version"], cur_rev
 
+    @_locked
     def activate_policy(
         self, policy_version: str, expected_revision: int | None = None,
         ridge_lambda: float = 1e-4, base_lr: float = 0.08, decay_rate: float = 0.96,
@@ -177,6 +208,7 @@ class HydroLedgerStore:
             raise
         return self.get_active_policy()
 
+    @_locked
     def commit_batch(
         self, batch_id: str, payload_digest: str, policy_version: str, expected_revision: int | None,
         valid_count: int, quarantined_count: int, parity_diff: float, step_index: int,
@@ -230,6 +262,7 @@ class HydroLedgerStore:
                 self._conn.execute("ROLLBACK")
             raise
 
+    @_locked
     def rollback_policy(self, target_version: str, expected_revision: int | None = None) -> RollbackReceipt:
         """Roll back to target_version, freezing superseded batches and checkpoints."""
         self._conn.execute("BEGIN IMMEDIATE")
@@ -253,6 +286,7 @@ class HydroLedgerStore:
                 self._conn.execute("ROLLBACK")
             raise
 
+    @_locked
     def retract_late_batch(self, batch_id: str, expected_revision: int | None = None) -> dict[str, Any]:
         """Retract a late/corrupted batch and freeze dependent checkpoints."""
         self._conn.execute("BEGIN IMMEDIATE")
@@ -278,6 +312,7 @@ class HydroLedgerStore:
                 self._conn.execute("ROLLBACK")
             raise
 
+    @_locked
     def get_state_summary(self) -> dict[str, Any]:
         """Return current ledger state, active checkpoint, and batch status counts."""
         policy = self.get_active_policy()
@@ -300,12 +335,87 @@ class HydroLedgerStore:
             "batch_status_counts": counts,
         }
 
+    @_locked
     def list_audit_records(self, limit: int = 50) -> dict[str, Any]:
-        """Return recent batch commits and audit events."""
+        """Return recent batch commits, prediction records, and audit events."""
         batches = [dict(row) for row in self._conn.execute("SELECT * FROM batch_commits ORDER BY revision DESC LIMIT ?", (limit,)).fetchall()]
+        predictions = [dict(row) for row in self._conn.execute("SELECT * FROM predictions ORDER BY created_at DESC, prediction_id DESC LIMIT ?", (limit,)).fetchall()]
         events = []
         for row in self._conn.execute("SELECT * FROM audit_events ORDER BY event_id DESC LIMIT ?", (limit,)).fetchall():
             item = dict(row)
             item["detail"] = json.loads(item.pop("detail_json"))
             events.append(item)
-        return {"batches": batches, "events": events}
+        return {"batches": batches, "predictions": predictions, "events": events}
+
+    @_locked
+    def record_prediction(
+        self,
+        prediction_id: str,
+        target_label: str,
+        policy_version: str,
+        payload_digest: str,
+        status: str,
+        allow_predict: bool,
+        predicted_kt: float | None,
+        predicted_kq: float | None,
+        support_count: int,
+        expected_revision: int | None = None,
+    ) -> PredictionReceipt:
+        """Persist a target-condition prediction (or its deferral) idempotently.
+
+        Prediction ids are replay keys: a matching payload digest returns
+        ``deduplicated=True`` without touching the ledger revision.  A
+        mismatched payload under the same id raises ``PayloadConflictError``.
+        Deferrals never require a policy match; a numeric prediction must target
+        the active policy version.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._conn.execute(
+                "SELECT * FROM predictions WHERE prediction_id = ?", (prediction_id,)
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_digest"] == payload_digest:
+                    self._conn.execute("COMMIT")
+                    return PredictionReceipt(
+                        prediction_id=prediction_id, target_label=existing["target_label"],
+                        policy_version=existing["policy_version"], revision=int(existing["revision"]),
+                        status=existing["status"], allow_predict=bool(existing["allow_predict"]),
+                        predicted_kt=existing["predicted_kt"], predicted_kq=existing["predicted_kq"],
+                        support_count=int(existing["support_count"]), payload_digest=payload_digest,
+                        deduplicated=True, message="idempotent_replay",
+                    )
+                raise PayloadConflictError(
+                    f"prediction_id {prediction_id} exists with a different payload digest"
+                )
+
+            active_ver, cur_rev = self._require_revision(expected_revision)
+            if allow_predict and policy_version != active_ver:
+                raise StalePolicyError(
+                    f"prediction policy {policy_version} is not the active policy {active_ver}"
+                )
+            now = _utc_now()
+            self._conn.execute(
+                "INSERT INTO predictions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    prediction_id, target_label, policy_version, cur_rev, status,
+                    int(allow_predict), predicted_kt, predicted_kq, support_count, payload_digest, now,
+                ),
+            )
+            self._audit(
+                "PREDICTION_RECORDED", policy_version, cur_rev, prediction_id,
+                {"target": target_label, "status": status, "allow_predict": allow_predict, "support": support_count},
+                now,
+            )
+            self._conn.execute("COMMIT")
+            return PredictionReceipt(
+                prediction_id=prediction_id, target_label=target_label,
+                policy_version=policy_version, revision=cur_rev, status=status,
+                allow_predict=allow_predict, predicted_kt=predicted_kt, predicted_kq=predicted_kq,
+                support_count=support_count, payload_digest=payload_digest,
+                deduplicated=False, message="recorded" if allow_predict else "deferred",
+            )
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise

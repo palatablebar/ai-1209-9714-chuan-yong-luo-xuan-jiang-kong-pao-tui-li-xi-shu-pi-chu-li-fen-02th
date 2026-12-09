@@ -10,6 +10,7 @@ from prop_cav_reduce.cli import main as cli_main
 from prop_cav_reduce.coordinator import HydroCoordinator
 from prop_cav_reduce.http_api import HydroApiRouter, create_server
 from prop_cav_reduce.prop_parity_suite import generate_synthetic_tunnel_runs
+from prop_cav_reduce.tunnel_run_intake import TunnelSample
 
 
 class TestCliAndHttpApi(unittest.TestCase):
@@ -60,6 +61,93 @@ class TestCliAndHttpApi(unittest.TestCase):
         status3, err = self.router.dispatch("POST", "/api/v1/hydro/batches", stale_payload)
         self.assertEqual(status3, 409)
         self.assertEqual(err["error"], "conflict")
+
+    def test_http_prediction_endpoint_supplement_ladder_and_idempotency(self) -> None:
+        base = generate_synthetic_tunnel_runs(70, seed=2026, include_padding=False)
+        target = [s for s in base if s.run_id == "RUN-000"][:3]
+        rest = [s for s in base if s.run_id != "RUN-000"]
+        payload = {
+            "batch_id": "HTTP-PRED-1",
+            "policy_version": "v1.0-baseline",
+            "target_runs": ["RUN-000"],
+            "samples": [asdict(s) for s in [*target, *rest]],
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        status, body = self.router.dispatch("POST", "/api/v1/hydro/predictions", raw)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["allow_predict"])
+        self.assertIsNotNone(body["predicted_kt"])
+        self.assertFalse(body["receipt"]["deduplicated"])
+
+        status2, body2 = self.router.dispatch("POST", "/api/v1/hydro/predictions", raw)
+        self.assertEqual(status2, 200)
+        self.assertTrue(body2["receipt"]["deduplicated"])
+
+        # A target with no valid taps must not issue a prediction.
+        dead = TunnelSample(
+            "DEAD-P", "RUN-000", 0, "tap-0", 1000, -9999.0, 1.2, 2.0, 1.0, 0.3, 0.04, 95.0
+        )
+        dead_payload = {**payload, "batch_id": "HTTP-PRED-DEAD", "samples": [asdict(dead), *[asdict(s) for s in rest]]}
+        st_dead, body_dead = self.router.dispatch(
+            "POST", "/api/v1/hydro/predictions", json.dumps(dead_payload).encode("utf-8")
+        )
+        self.assertEqual(st_dead, 200)
+        self.assertFalse(body_dead["allow_predict"])
+        self.assertIsNone(body_dead["predicted_kt"])
+        self.assertEqual(body_dead["status"], "INSUFFICIENT_TARGET")
+
+    def test_http_prediction_requires_target_selection(self) -> None:
+        payload = json.dumps(
+            {"batch_id": "HTTP-NO-TARGET", "samples": [asdict(s) for s in generate_synthetic_tunnel_runs(4)]}
+        ).encode("utf-8")
+        status, body = self.router.dispatch("POST", "/api/v1/hydro/predictions", payload)
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "bad_request")
+
+    def test_concurrent_voyages_do_not_interfere(self) -> None:
+        base = generate_synthetic_tunnel_runs(70, seed=2026, include_padding=False)
+        serial = {}
+        for target_run in ("RUN-000", "RUN-001", "RUN-002"):
+            target = [s for s in base if s.run_id == target_run][:3]
+            rest = [s for s in base if s.run_id != target_run]
+            payload = {
+                "batch_id": f"SER-{target_run}",
+                "policy_version": "v1.0-baseline",
+                "target_runs": [target_run],
+                "samples": [asdict(s) for s in [*target, *rest]],
+            }
+            _, body = self.router.dispatch("POST", "/api/v1/hydro/predictions", json.dumps(payload).encode())
+            serial[target_run] = (body["predicted_kt"], body["predicted_kq"])
+
+        concurrent: dict[str, tuple] = {}
+        errors: list = []
+
+        def worker(target_run: str) -> None:
+            try:
+                target = [s for s in base if s.run_id == target_run][:3]
+                rest = [s for s in base if s.run_id != target_run]
+                payload = {
+                    "batch_id": f"CON-{target_run}",
+                    "policy_version": "v1.0-baseline",
+                    "target_runs": [target_run],
+                    "samples": [asdict(s) for s in [*target, *rest]],
+                }
+                status, body = self.router.dispatch(
+                    "POST", "/api/v1/hydro/predictions", json.dumps(payload).encode()
+                )
+                concurrent[target_run] = (body["predicted_kt"], body["predicted_kq"])
+                self.assertEqual(status, 200)
+            except Exception as exc:  # pragma: no cover - regression surface
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(run,)) for run in serial]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        for run, values in serial.items():
+            self.assertEqual(concurrent[run], values)
 
     def test_http_rollback_and_audit_endpoint(self) -> None:
         self.coord.ledger.activate_policy("v2.0-high-cav", expected_revision=1)

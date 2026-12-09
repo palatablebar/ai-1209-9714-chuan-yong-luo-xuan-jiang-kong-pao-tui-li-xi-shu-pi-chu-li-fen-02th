@@ -28,6 +28,7 @@ Polynomial feature vector $\phi$:
 - `demo`: Runs an end-to-end cavitation tunnel batch demonstration with dead-tap isolation, padding masking, acoustic spike gating, SQLite WAL commit, and five-way parity diagnostics.
 - `bench --items 1500 --batch-size 50`: Benchmarks linear scaling and `tracemalloc` peak memory across `N/2` and `N` samples.
 - `fault-replay` (alias `fuzz`): Replays adversarial boundary conditions (offset cancellation, zero-variance channels, all-padding micro-batches, future-window leakage, tip-vortex spikes vs. low-sigma cavitation tails, policy rollback, and late retraction).
+- `predict --target-run RUN-000` (or `--target-point "J,sigma,Re,P/D"`, `*` = unspecified): Predicts a sparse target condition's Kt/Kq from healthy neighbouring-condition taps, or returns a supplement decision. `--neighbor-run` pins donors.
 - `serve --host 0.0.0.0 --port 8000`: Launches `ThreadingHTTPServer`.
 
 ## HTTP API Endpoints
@@ -38,5 +39,32 @@ Polynomial feature vector $\phi$:
 | `GET` | `/routes` | Route inventory | `200` |
 | `GET` | `/api/v1/hydro/state` | Active policy version, revision, and latest checkpoint | `200` |
 | `POST` | `/api/v1/hydro/batches` | Ingest, reduce, gate, and commit a tunnel batch | `200`, `400`, `409`, `422` |
+| `POST` | `/api/v1/hydro/predictions` | Predict a sparse target condition or defer to supplemental taps | `200`, `400`, `409`, `422` |
 | `POST` | `/api/v1/hydro/policies/rollback` | Roll back active policy and freeze superseded state | `200`, `400`, `404`, `409` |
-| `GET` | `/api/v1/hydro/audit` | Commit ledger, quarantined spikes, and frozen batches | `200` |
+| `GET` | `/api/v1/hydro/audit` | Commit ledger, prediction records, quarantined spikes, and frozen batches | `200` |
+
+## Target-Condition Prediction
+
+Request shape for `POST /api/v1/hydro/predictions`:
+
+```json
+{
+  "batch_id": "P-1",
+  "policy_version": "v1.0-baseline",
+  "target_runs": ["RUN-000"],
+  "target_point": [0.52, 1.2, null, null],
+  "neighbor_runs": ["RUN-003"],
+  "samples": [ ... ]
+}
+```
+
+Provide `target_runs` or `target_point` (`null`/`*` leaves a channel free to be taken from the target centroid). The response `status` is one of:
+
+| Status | `allow_predict` | Meaning |
+| --- | --- | --- |
+| `PREDICT_TARGET_ONLY` | `true` | Target owns enough healthy taps; fit from target taps only. |
+| `PREDICT_WITH_NEIGHBORS` | `true` | Sparse target; healthy neighbours donate at `neighbor_weight`. |
+| `WAIT_SUPPLEMENT` | `false` | Joined support too small, donor share too high, or fit unstable. |
+| `INSUFFICIENT_TARGET` | `false` | Target has no valid (healthy) tap. |
+
+When `allow_predict` is `false`, `predicted_kt` and `predicted_kq` are always `null`; the verdict is recorded idempotently in the ledger so a replay cannot emit a second prediction.

@@ -181,3 +181,48 @@ class TestHydroCkptWal(unittest.TestCase):
         audit = self.store.list_audit_records()
         self.assertEqual(audit["batches"][0]["batch_id"], "B-AUD")
         self.assertTrue(any(e["event_type"] == "BATCH_COMMITTED" for e in audit["events"]))
+
+    def test_prediction_record_is_idempotent_and_audited(self) -> None:
+        digest = compute_payload_digest({"p": 1})
+        first = self.store.record_prediction(
+            "P-1", "runs:RUN-A", "v1.0-baseline", digest, "PREDICT_WITH_NEIGHBORS",
+            True, 0.4, 0.05, 12,
+        )
+        self.assertFalse(first.deduplicated)
+        self.assertEqual(first.revision, 1)
+        self.assertEqual(self.store.get_active_policy().revision, 1)
+
+        replay = self.store.record_prediction(
+            "P-1", "runs:RUN-A", "v1.0-baseline", digest, "PREDICT_WITH_NEIGHBORS",
+            True, 0.4, 0.05, 12,
+        )
+        self.assertTrue(replay.deduplicated)
+        audit = self.store.list_audit_records()
+        self.assertTrue(any(e["event_type"] == "PREDICTION_RECORDED" for e in audit["events"]))
+        self.assertEqual(audit["predictions"][0]["prediction_id"], "P-1")
+
+    def test_prediction_conflicting_payload_and_stale_policy_raise(self) -> None:
+        d1 = compute_payload_digest({"p": 1})
+        d2 = compute_payload_digest({"p": 2})
+        self.store.record_prediction(
+            "P-2", "runs:RUN-B", "v1.0-baseline", d1, "PREDICT_TARGET_ONLY", True, 0.3, 0.04, 10
+        )
+        with self.assertRaises(PayloadConflictError):
+            self.store.record_prediction(
+                "P-2", "runs:RUN-B", "v1.0-baseline", d2, "WAIT_SUPPLEMENT", False, None, None, 0
+            )
+        with self.assertRaises(StalePolicyError):
+            self.store.record_prediction(
+                "P-3", "runs:RUN-C", "v2.0-high-cav", compute_payload_digest({"p": 3}),
+                "PREDICT_TARGET_ONLY", True, 0.3, 0.04, 10,
+            )
+
+    def test_deferred_prediction_needs_no_active_policy_and_never_issues_value(self) -> None:
+        receipt = self.store.record_prediction(
+            "P-DEFER", "runs:RUN-D", "v2.0-high-cav", compute_payload_digest({"p": 4}),
+            "WAIT_SUPPLEMENT", False, None, None, 3,
+        )
+        self.assertTrue(receipt.deduplicated is False)
+        self.assertFalse(receipt.allow_predict)
+        self.assertIsNone(receipt.predicted_kt)
+        self.assertIsNone(receipt.predicted_kq)

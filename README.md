@@ -14,6 +14,7 @@ Implemented purely with Python 3.11 standard library (`sqlite3` WAL, `http.serve
 - `thrust_coeff_accum`: Hydrodynamic regression gradient accumulation, L2 norm clipping, and scheduled step decay.
 - `vortex_outlier_gate`: Tip-vortex acoustic spike isolation, low-sigma cavitation tail preservation, parity verification, and commit gating.
 - `hydro_ckpt_wal`: SQLite WAL operating-condition policy ledger, checkpoint snapshots, idempotent batch commits, optimistic locking, and rollback/retraction.
+- `target_condition_predict`: Sparse target-condition Kt/Kq prediction with healthy neighbour-condition donors, row-local junk isolation, permutation/split invariance, and a predict-vs-supplement commit decision.
 - `prop_parity_suite`: Five-way parity suite (`single`, `micro_batch`, `full_batch`, `shuffled`, `sharded`) and linear `tracemalloc` benchmark.
 
 ## Quickstart
@@ -23,6 +24,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m prop_cav_reduce.cli demo
 PYTHONPATH=src python3 -m prop_cav_reduce.cli bench --items 1500 --batch-size 50
 PYTHONPATH=src python3 -m prop_cav_reduce.cli fault-replay
+PYTHONPATH=src python3 -m prop_cav_reduce.cli predict --target-run RUN-000
 PYTHONPATH=src python3 -m prop_cav_reduce.cli serve --host 0.0.0.0 --port 8000
 ```
 

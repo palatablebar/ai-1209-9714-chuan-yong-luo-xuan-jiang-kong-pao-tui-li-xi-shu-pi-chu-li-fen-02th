@@ -46,11 +46,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay_p.add_argument("--db-path", default=":memory:", help="SQLite WAL path or :memory:")
 
+    predict_p = sub.add_parser(
+        "predict",
+        help="Predict a sparse target condition's Kt/Kq or wait for supplemental taps",
+    )
+    predict_p.add_argument("--target-run", action="append", default=None, help="Target tunnel run id")
+    predict_p.add_argument(
+        "--target-point",
+        default=None,
+        help="Target operating point as J,sigma,Re,P/D (use * for an unspecified channel)",
+    )
+    predict_p.add_argument("--neighbor-run", action="append", default=None, help="Pin donor tunnel run id")
+    predict_p.add_argument("--items", type=int, default=70, help="Synthetic cross-run samples")
+    predict_p.add_argument("--seed", type=int, default=2026, help="Deterministic seed")
+    predict_p.add_argument("--db-path", default=":memory:", help="SQLite WAL path or :memory:")
+
     serve_p = sub.add_parser("serve", help="Start the ThreadingHTTPServer API")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind address")
     serve_p.add_argument("--port", type=int, default=8000, help="Listen port")
     serve_p.add_argument("--db-path", default=None, help="SQLite WAL database path")
     return parser
+
+
+def _parse_target_point(raw: str | None) -> tuple[float | None, ...] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--target-point must have exactly 4 comma-separated channels")
+    return tuple(None if p == "*" else float(p) for p in parts)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -80,6 +104,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             coord.close()
         print(json.dumps(output, indent=2, ensure_ascii=True))
         return 0 if output.get("all_passed") else 1
+
+    if args.command == "predict":
+        from prop_cav_reduce.prop_parity_suite import generate_synthetic_tunnel_runs
+
+        coord = HydroCoordinator(db_path=args.db_path)
+        try:
+            samples = generate_synthetic_tunnel_runs(args.items, seed=args.seed, include_padding=True)
+            target_point = _parse_target_point(args.target_point)
+            target_runs = tuple(args.target_run or ())
+            if not target_runs and target_point is None:
+                target_runs = ("RUN-000",)
+            # Thin the target run so the neighbour-donation path is exercised.
+            if target_runs and not args.target_point:
+                target_set = set(target_runs)
+                kept = 0
+                thinned = []
+                for s in samples:
+                    if s.run_id in target_set:
+                        if kept < 3:
+                            thinned.append(s)
+                            kept += 1
+                    else:
+                        thinned.append(s)
+                samples = thinned
+            payload = {
+                "batch_id": f"PREDICT-{args.seed}",
+                "samples": [asdict(s) for s in samples],
+                "target_runs": list(target_runs),
+                "neighbor_runs": list(args.neighbor_run or ()),
+            }
+            if target_point is not None:
+                payload["target_point"] = list(target_point)
+            output = coord.predict_condition(payload)
+        finally:
+            coord.close()
+        print(json.dumps(output, indent=2, ensure_ascii=True))
+        return 0
 
     if args.command == "serve":
         db_path = args.db_path or _default_db_path()

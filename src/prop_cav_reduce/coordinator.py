@@ -28,6 +28,11 @@ from prop_cav_reduce.thrust_coeff_accum.service import (
 )
 from prop_cav_reduce.tunnel_run_intake.contracts import TunnelSample, WindowGateConfig
 from prop_cav_reduce.tunnel_run_intake.service import slice_micro_batches
+from prop_cav_reduce.target_condition_predict.contracts import (
+    PredictionPolicy,
+    TargetSelection,
+)
+from prop_cav_reduce.target_condition_predict.service import predict_target_condition
 from prop_cav_reduce.vortex_outlier_gate.contracts import GatePolicy
 from prop_cav_reduce.vortex_outlier_gate.service import (
     apply_gate_weights,
@@ -186,6 +191,95 @@ class HydroCoordinator:
             "state": self.ledger.get_state_summary(),
         }
 
+    def predict_condition(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Predict a sparse target condition and record the verdict in the ledger.
+
+        The workload is the real network face of ``target_condition_predict``:
+        cross-run samples arrive shuffled, a sparse target condition is selected
+        by run id or operating point, and the system decides whether to issue a
+        Kt/Kq prediction or wait for supplemental taps.  The verdict is recorded
+        idempotently so a replayed request cannot create a second prediction.
+        """
+        batch_id = str(payload.get("batch_id", "")).strip()
+        if not batch_id:
+            raise ValueError("batch_id is required")
+        raw_samples = payload.get("samples")
+        if not isinstance(raw_samples, list) or not raw_samples:
+            raise ValueError("samples must be a non-empty list")
+
+        active_policy = self.ledger.get_active_policy()
+        requested_version = str(payload.get("policy_version") or active_policy.policy_version)
+        if requested_version != active_policy.policy_version or active_policy.frozen:
+            raise StalePolicyError(
+                f"requested policy {requested_version} does not match active {active_policy.policy_version}"
+            )
+
+        target_runs = tuple(str(r) for r in payload.get("target_runs", ()))
+        target_point = payload.get("target_point")
+        if target_point is not None:
+            target_point = tuple(None if v is None else float(v) for v in target_point)
+        neighbor_runs = tuple(str(r) for r in payload.get("neighbor_runs", ()))
+        if not target_runs and target_point is None:
+            raise ValueError("target_runs or target_point is required")
+
+        selection = TargetSelection(
+            target_runs=target_runs,
+            target_point=target_point,  # type: ignore[arg-type]
+            neighbor_runs=neighbor_runs,
+        )
+        policy = PredictionPolicy(
+            policy_version=active_policy.policy_version,
+            revision=active_policy.revision,
+            ridge_lambda=active_policy.ridge_lambda,
+            acoustic_spike_db=active_policy.acoustic_spike_db,
+        )
+        window_cfg = None
+        if "window_start_ms" in payload or "window_end_ms" in payload:
+            window_cfg = WindowGateConfig(
+                window_start_ms=int(payload.get("window_start_ms", 0)),
+                window_end_ms=int(payload.get("window_end_ms", 0)),
+                late_grace_ms=int(payload.get("late_grace_ms", 2500)),
+            )
+
+        prediction = predict_target_condition(
+            batch_id=batch_id,
+            raw_samples=raw_samples,
+            selection=selection,
+            policy=policy,
+            active_policy_version=active_policy.policy_version,
+            window_cfg=window_cfg,
+        )
+        digest = compute_payload_digest(
+            {
+                "batch_id": batch_id,
+                "policy_version": requested_version,
+                "target": prediction.target_label,
+                "status": prediction.status,
+                "predicted_kt": prediction.predicted_kt,
+                "predicted_kq": prediction.predicted_kq,
+                "support_count": prediction.support_count,
+                "digest": prediction.prediction_digest,
+            }
+        )
+        receipt = self.ledger.record_prediction(
+            prediction_id=batch_id,
+            target_label=prediction.target_label,
+            policy_version=active_policy.policy_version,
+            payload_digest=digest,
+            status=prediction.status,
+            allow_predict=prediction.allow_predict,
+            predicted_kt=prediction.predicted_kt,
+            predicted_kq=prediction.predicted_kq,
+            support_count=prediction.support_count,
+            expected_revision=(
+                int(payload["expected_revision"]) if payload.get("expected_revision") is not None else None
+            ),
+        )
+        return {
+            "receipt": asdict(receipt),
+            **asdict(prediction),
+        }
+
     def rollback_policy(self, target_version: str, expected_revision: int | None = None) -> dict[str, Any]:
         """Roll back to target_version and return receipt plus updated state."""
         receipt = self.ledger.rollback_policy(target_version=target_version, expected_revision=expected_revision)
@@ -213,6 +307,30 @@ class HydroCoordinator:
             "passed": parity.passed, "max_coeff_diff": parity.max_coeff_diff,
             "max_weight_diff": parity.max_weight_diff, "sample_count": parity.sample_count,
             "modes": [m.mode for m in parity.modes],
+        }
+
+        # Sparse target-condition prediction: a target run with only a few healthy
+        # taps borrows neighbouring conditions and decides predict vs. wait.
+        prediction_samples = generate_synthetic_tunnel_runs(72, seed=2026, include_padding=False)
+        sparse_target = [s for s in prediction_samples if s.run_id == "RUN-000"][:3]
+        prediction = predict_target_condition(
+            batch_id="DEMO-PREDICT-001",
+            raw_samples=[*sparse_target, *[s for s in prediction_samples if s.run_id != "RUN-000"]],
+            selection=TargetSelection(target_runs=("RUN-000",)),
+            policy=PredictionPolicy(
+                policy_version=self.ledger.get_active_policy().policy_version,
+                revision=self.ledger.get_active_policy().revision,
+            ),
+            active_policy_version=self.ledger.get_active_policy().policy_version,
+        )
+        result["target_prediction"] = {
+            "status": prediction.status,
+            "allow_predict": prediction.allow_predict,
+            "predicted_kt": prediction.predicted_kt,
+            "predicted_kq": prediction.predicted_kq,
+            "target_valid_count": prediction.target_valid_count,
+            "neighbor_valid_count": prediction.neighbor_valid_count,
+            "support_count": prediction.support_count,
         }
         return result
 
@@ -244,6 +362,43 @@ class HydroCoordinator:
         except StalePolicyError:
             stale_blocked = True
         checks["rollback_freezes_superseded"] = rb["rollback"]["frozen_batches"] >= 1 and stale_blocked
+
+        # Sparse prediction fault ladder: junk in neighbouring conditions must not
+        # move the prediction, and a dead target must never emit a value.  The
+        # ledger was rolled back to v1.0-baseline above, so bind to that policy.
+        active = self.ledger.get_active_policy()
+        active_version = active.policy_version
+        sparse_policy = PredictionPolicy(
+            policy_version=active_version,
+            revision=active.revision,
+            acoustic_spike_db=active.acoustic_spike_db,
+        )
+        pred_base_samples = generate_synthetic_tunnel_runs(72, seed=2026, include_padding=False)
+        pred_target = [s for s in pred_base_samples if s.run_id == "RUN-000"][:3]
+        pred_rest = [s for s in pred_base_samples if s.run_id != "RUN-000"]
+        pred_base = predict_target_condition(
+            "FAULT-PRED", [*pred_target, *pred_rest], TargetSelection(target_runs=("RUN-000",)),
+            sparse_policy, active_version,
+        )
+        pred_junk = predict_target_condition(
+            "FAULT-PRED-JUNK",
+            [*pred_target, *pred_rest,
+             TunnelSample("J-SPIKE", "RUN-003", 60, "tap-s", 1000, 0.8, 1.5, 2.0, 1.0, 2.8, 0.3, 150.0),
+             TunnelSample("J-DEAD", "RUN-004", 61, "tap-d", 1000, -9999.0, 1.5, 2.0, 1.0, 0.3, 0.04, 95.0)],
+            TargetSelection(target_runs=("RUN-000",)), sparse_policy, active_version,
+        )
+        checks["neighbor_junk_does_not_change_prediction"] = (
+            pred_base.predicted_kt == pred_junk.predicted_kt
+            and pred_base.predicted_kq == pred_junk.predicted_kq
+        )
+        dead_target = [TunnelSample("D-ONLY", "RUN-000", 0, "t", 1000, -9999.0, 1.2, 2.0, 1.0, 0.3, 0.04, 95.0)]
+        pred_dead = predict_target_condition(
+            "FAULT-PRED-DEAD", [*dead_target, *pred_rest], TargetSelection(target_runs=("RUN-000",)),
+            sparse_policy, active_version,
+        )
+        checks["dead_target_blocks_prediction"] = (
+            (not pred_dead.allow_predict) and pred_dead.predicted_kt is None and pred_dead.predicted_kq is None
+        )
         return {
             "all_passed": all(checks.values()), "checks": checks,
             "parity_max_coeff_diff": parity_res.max_coeff_diff, "parity_max_weight_diff": parity_res.max_weight_diff,

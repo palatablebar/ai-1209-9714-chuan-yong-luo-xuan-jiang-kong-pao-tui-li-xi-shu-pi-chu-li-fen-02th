@@ -76,3 +76,21 @@ class RollbackReceipt:
     frozen_batches: int
     frozen_checkpoints: int
     restored_checkpoint_id: str
+
+
+@dataclass(frozen=True)
+class PredictionReceipt:
+    """Outcome of recording (or deferring) a target-condition prediction."""
+
+    prediction_id: str
+    target_label: str
+    policy_version: str
+    revision: int
+    status: str
+    allow_predict: bool
+    predicted_kt: float | None
+    predicted_kq: float | None
+    support_count: int
+    payload_digest: str
+    deduplicated: bool
+    message: str
